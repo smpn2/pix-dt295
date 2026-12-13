@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -27,7 +27,7 @@ dt295 = { path = "src/dt295" }
 dt295-frmon = { path = "src/dt295-frmon" }
 
 # Windows: WinUSB / SetupAPI / file and thread APIs for the USB backend and the DLL.
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Devices_Usb",
     "Win32_Devices_DeviceAndDriverInstallation",

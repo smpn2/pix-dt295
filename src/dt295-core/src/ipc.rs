@@ -10,7 +10,9 @@
 //! apart, and nothing is left in the folder itself (which may be one where a socket
 //! cannot be made, such as a network drive). Beside the socket file stays
 //! `<socket file>.lock`, which a daemon holds while it replaces or removes the socket
-//! file. Where a Unix domain socket cannot be used
+//! file, and in which a daemon on Windows notes the socket file it made (on some
+//! versions of Windows a daemon that did not end normally leaves a plain file there,
+//! [`left_by_a_daemon`]). Where a Unix domain socket cannot be used
 //! (Windows before 1803, or a temporary folder whose path is too long for a socket
 //! address), the folder's loopback port is used instead ([`Target::of_folder`]).
 
@@ -163,7 +165,8 @@ fn addresses(addr: &str) -> io::Result<Vec<SocketAddr>> {
 /// Whether the file at `path` (not followed) is a Unix domain socket's, so that no other
 /// file is ever removed in its place (a connection to a plain file fails as one to a
 /// socket that nobody serves does): on Linux by its type, on Windows by its reparse
-/// tag. A symbolic link, a junction or a cloud file is a reparse point too.
+/// tag. A symbolic link, a junction or a cloud file is a reparse point too. Not every
+/// socket file on Windows has the tag: see [`left_by_a_daemon`].
 #[cfg(unix)]
 fn is_socket_file(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::FileTypeExt;
@@ -259,6 +262,51 @@ fn lock_socket_file(path: &Path) -> io::Result<fs::File> {
     Ok(f)
 }
 
+/// Note in the lock file `lock` the socket file `id` that this daemon made, for
+/// [`left_by_a_daemon`]: one line of a fixed width, written over the last.
+#[cfg(windows)]
+fn note_socket_file(lock: &fs::File, id: FileId) -> io::Result<()> {
+    use std::io::{Seek, Write};
+    let mut f = lock;
+    f.seek(io::SeekFrom::Start(0))?;
+    f.write_all(format!("{:08x} {:016x}\n", id.0, id.1).as_bytes())
+}
+
+/// The socket file that the lock file `lock` notes ([`note_socket_file`]); `None` in
+/// one that only an earlier version used (left empty).
+#[cfg(windows)]
+fn noted_socket_file(lock: &fs::File) -> Option<FileId> {
+    use std::io::{Read, Seek};
+    let mut f = lock;
+    f.seek(io::SeekFrom::Start(0)).ok()?;
+    let mut line = String::new();
+    f.take(64).read_to_string(&mut line).ok()?;
+    let (volume, index) = line.trim().split_once(' ')?;
+    Some((
+        u32::from_str_radix(volume, 16).ok()?,
+        u64::from_str_radix(index, 16).ok()?,
+    ))
+}
+
+/// Whether the plain file at `path` is a socket file that a daemon made, as the lock
+/// file `lock` notes it. On Windows 10 1909 the socket file that a daemon which did not
+/// end normally leaves is a plain file, not a reparse point, so [`is_socket_file`]
+/// cannot tell it from another file. Only an empty file that is still the one noted
+/// counts: removed and made again, a file is another one ([`file_id`]).
+#[cfg(windows)]
+fn left_by_a_daemon(path: &Path, lock: Option<&fs::File>) -> bool {
+    lock.and_then(noted_socket_file).is_some_and(|noted| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
+            && file_id(path).is_ok_and(|id| id == noted)
+    })
+}
+
+/// On Linux the file's type tells ([`is_socket_file`]).
+#[cfg(unix)]
+fn left_by_a_daemon(_: &Path, _: Option<&fs::File>) -> bool {
+    false
+}
+
 /// Listen on `target`, non-blocking. A socket file that a daemon now gone left behind
 /// is replaced; one where a daemon answers is an error, so that one daemon serves a
 /// target, and so is any other file there. On Linux the socket's group may use it too
@@ -274,15 +322,19 @@ pub fn listen(target: &Target) -> io::Result<Listener> {
             let addr = SockAddr::unix(path)?;
             // a lock file that cannot be had (another user's, a file system without
             // locks) leaves only the race of daemons starting together
-            let _lock = lock_socket_file(path)
+            let lock = lock_socket_file(path)
                 .inspect_err(|e| warn!("{}.lock: {e}; going on without the lock", path.display()))
                 .ok();
             // not followed: on Windows the socket file is a reparse point
             if fs::symlink_metadata(path).is_ok() {
-                if !is_socket_file(path)? {
+                if !is_socket_file(path)? && !left_by_a_daemon(path, lock.as_ref()) {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        format!("{} exists and is not a socket", path.display()),
+                        format!(
+                            "{} exists and is not a socket; remove it if a dt295 serve \
+                             that did not end normally left it",
+                            path.display()
+                        ),
                     ));
                 }
                 if unix_socket()?.connect(&addr).is_ok() {
@@ -303,6 +355,11 @@ pub fn listen(target: &Target) -> io::Result<Listener> {
             // listening before the lock goes: the next daemon finds this one answering
             l.listen(BACKLOG)?;
             let id = file_id(path)?;
+            // not noted in another user's lock file, which is open for reading only
+            #[cfg(windows)]
+            if let Some(lock) = &lock {
+                let _ = note_socket_file(lock, id);
+            }
             (l, Some((path.clone(), id)))
         }
         Target::Tcp(addr) => {
@@ -623,6 +680,62 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(kept.unwrap(), b"keep me", "the file stays");
+    }
+
+    /// The plain file that a daemon which did not end normally leaves on Windows 10 1909:
+    /// replaced when the lock file notes it, kept when it does not or when the file has
+    /// something in it.
+    #[cfg(windows)]
+    #[test]
+    fn a_plain_socket_file_left_behind_is_replaced() {
+        let path =
+            std::env::temp_dir().join(format!("dt295-ipc-plain-{}.sock", std::process::id()));
+        let mut lock_path = path.clone().into_os_string();
+        lock_path.push(".lock");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+        let target = Target::Unix(path.clone());
+        let note = |path: &Path| {
+            let lock = lock_socket_file(path).expect("the lock");
+            note_socket_file(&lock, file_id(path).expect("the file")).expect("noted");
+        };
+
+        // a daemon notes the socket file it made
+        let listener = listen(&target).expect("listen");
+        let lock = lock_socket_file(&path).expect("the lock");
+        assert_eq!(
+            noted_socket_file(&lock),
+            listener.file.as_ref().map(|f| f.1)
+        );
+        drop(lock);
+        unlisten(listener);
+
+        // not noted (as one an earlier version left): kept
+        fs::write(&path, b"").unwrap();
+        let Err(err) = listen(&target) else {
+            panic!("replaced a plain file that no daemon noted");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(fs::symlink_metadata(&path).is_ok(), "the file stays");
+
+        // noted: replaced
+        note(&path);
+        let listener = listen(&target).expect("listen in the place of the noted file");
+        let client = connect(&target).expect("the new daemon answers");
+        drop(client);
+        unlisten(listener);
+
+        // noted, but something is in it: kept
+        fs::write(&path, b"keep me").unwrap();
+        note(&path);
+        let Err(err) = listen(&target) else {
+            panic!("listened in the place of a file with something in it");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"keep me", "the file stays");
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
     }
 
     #[test]
