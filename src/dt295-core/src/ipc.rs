@@ -10,9 +10,10 @@
 //! apart, and nothing is left in the folder itself (which may be one where a socket
 //! cannot be made, such as a network drive). Beside the socket file stays
 //! `<socket file>.lock`, which a daemon holds while it replaces or removes the socket
-//! file, and in which a daemon on Windows notes the socket file it made (on some
-//! versions of Windows a daemon that did not end normally leaves a plain file there,
-//! [`left_by_a_daemon`]). Where a Unix domain socket cannot be used
+//! file, and a client on Windows while it connects ([`lock_to_connect`]), and in which a
+//! daemon on Windows notes the socket file it made (on some versions of Windows a
+//! daemon that did not end normally leaves a plain file there, [`left_by_a_daemon`]).
+//! Where a Unix domain socket cannot be used
 //! (Windows before 1803, or a temporary folder whose path is too long for a socket
 //! address), the folder's loopback port is used instead ([`Target::of_folder`]).
 
@@ -407,10 +408,33 @@ pub fn unlisten(listener: Listener) {
     }
 }
 
-/// Connect to the daemon at `target` (blocking).
+/// Before connecting to the socket file `path` on Windows: the file is there, and its
+/// lock is held until the file returned is dropped. On Windows 10 1909 a connection to
+/// a path where no file is fails and leaves a plain file there, which no daemon then
+/// replaces ([`left_by_a_daemon`] does not know it). So a client connects only to a
+/// file that is there, under the lock that a daemon holds while it removes the file
+/// (ending, or replacing it), so that the file does not go between the look and the
+/// connection. A file whose metadata cannot be read counts as there.
+#[cfg(windows)]
+fn lock_to_connect(path: &Path) -> io::Result<Option<fs::File>> {
+    let there = || match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    // not a lock file made beside a socket file that was never there
+    there()?;
+    let lock = lock_socket_file(path).ok();
+    there()?;
+    Ok(lock)
+}
+
+/// Connect to the daemon at `target` (blocking). On Windows a socket file that is not
+/// there is an error (`NotFound`) without a connection ([`lock_to_connect`]).
 pub fn connect(target: &Target) -> io::Result<Conn> {
     match target {
         Target::Unix(p) => {
+            #[cfg(windows)]
+            let _lock = lock_to_connect(p)?;
             let s = unix_socket()?;
             s.connect(&SockAddr::unix(p)?)?;
             Ok(s)
@@ -735,6 +759,51 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"keep me", "the file stays");
 
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+    }
+
+    /// On Windows a client connects only to a socket file that is there (Windows 10 1909
+    /// leaves a plain file where a connection finds none), and not while a daemon holds
+    /// the lock to remove it.
+    #[cfg(windows)]
+    #[test]
+    fn a_client_connects_only_to_a_socket_file_that_is_there() {
+        let path =
+            std::env::temp_dir().join(format!("dt295-ipc-client-{}.sock", std::process::id()));
+        let mut lock_path = path.clone().into_os_string();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+        let target = Target::Unix(path.clone());
+
+        let Err(err) = connect(&target) else {
+            panic!("connected where no file is");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(fs::symlink_metadata(&path).is_err(), "no file made");
+        assert!(
+            fs::symlink_metadata(&lock_path).is_err(),
+            "no lock file made"
+        );
+
+        // a daemon removes its file under the lock: the client waits, then finds none
+        let listener = listen(&target).expect("listen");
+        let held = lock_socket_file(&path).expect("the lock");
+        let waits = {
+            let target = target.clone();
+            std::thread::spawn(move || connect(&target))
+        };
+        sleep(Duration::from_millis(200));
+        assert!(!waits.is_finished(), "waits for the lock");
+        fs::remove_file(&path).expect("the daemon removes its file");
+        drop(held);
+        let Err(err) = waits.join().unwrap() else {
+            panic!("connected to a file that was removed");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(fs::symlink_metadata(&path).is_err(), "no file made");
+        drop(listener);
         let _ = fs::remove_file(&lock_path);
     }
 

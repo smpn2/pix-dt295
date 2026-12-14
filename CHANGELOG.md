@@ -1,5 +1,10 @@
 # 変更履歴
 
+## 0.9.0
+
+- Windows 10 1909 で、BonDriver が `dt295 serve` を起動できなかったのを修正 ("exists and is not a socket"、0.8.0 の修正では直っていなかった)。
+  0.8.0 以前の版が残したファイル (`%TEMP%\dt295-<ハッシュ>.sock`) は、一度だけ手で消す必要がある
+
 ## 0.8.0
 
 - Windows 10 1909 で `dt295 serve` が異常終了すると、残ったソケットのファイルのために次から起動できなくなっていたのを修正 ("exists and is not a socket")。
